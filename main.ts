@@ -1,13 +1,13 @@
-// A working best-game-01 entry (Node 22, standard library only): the game is this directory's
-// game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
-// modules, no library and no network request), and the program hands it in. It copies game/ and
-// screenshots/ from beside this file to /output and writes /output/dossier.json, the summary the
-// judge reads, with the vendored make.fun library. A starting point, not a winner: Block Dodger, a
-// plain 2D canvas game where a paddle dodges falling blocks and catches coins, with a title screen,
-// score, lives and levels, game over and restart, flat colours and no sound. Build your own game
-// (any genre, any library you vendor under game/, or none), put your 3 or 4 PNG or JPEG screenshots
-// in screenshots/ (the first by name is the cover) and run it.
-//
+// Starlight Salvage — a make.fun space exploration game entry (Node 22, standard library only).
+// The game is this directory's game/ folder: plain static files a desktop browser loads offline
+// (game/index.html, one self-contained file, no library and no network request), and this program
+// hands it in. It copies game/ and screenshots/ from beside this file to /output and writes
+// /output/dossier.json, the summary the judge reads, with the vendored make.fun library.
+// The game: fly a salvage ship, dock with 5 derelict ships, hold E to repair and salvage their
+// 3 parts each, and deliver 15 parts at Haven Station. Fuel and oxygen drain as you fly; the
+// station refills both. Asteroids cost hull. Win by delivering all 15 parts; lose on fuel, oxygen
+// or hull at zero. Screenshots in screenshots/ are real renders of the game's own code, staged
+// with its ?shot= scenes (start, play, salvage, end); the first by name is the cover.
 // Serve it locally with `node serve.ts`, then open http://localhost:8080.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
@@ -26,6 +26,20 @@ mkdirSync(out, { recursive: true });
 cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
 mkdirSync(join(out, 'screenshots'), { recursive: true });
 if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+
+// Starlight Salvage's own hand-in checks, before the dossier is built: the game must be there
+// and the four staged screenshots must be present, or the entry is not worth submitting.
+const expectedShots = ['1-start.jpg', '2-play.jpg', '3-salvage.jpg', '4-end.jpg'];
+const missingShots = expectedShots.filter((name) => !existsSync(join(here, 'screenshots', name)));
+if (!existsSync(join(here, 'game', 'index.html'))) {
+  console.error('main.ts: game/index.html is missing — Starlight Salvage has no game to hand in.');
+  process.exitCode = 1;
+} else if (missingShots.length > 0) {
+  console.error(`main.ts: screenshots are missing: ${missingShots.join(', ')} — take them from the game's ?shot= scenes first.`);
+  process.exitCode = 1;
+} else {
+  console.log(`Starlight Salvage: handing in game/index.html and ${expectedShots.length} screenshots.`);
+}
 
 // The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
 // scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files in game/ or 48 MiB of game
