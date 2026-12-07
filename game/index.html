@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Starlight Salvage — a space exploration game</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html,body{margin:0;padding:0;background:#04060f;height:100%;overflow:hidden;font-family:Verdana,Arial,sans-serif}
+  #wrap{width:1280px;height:720px;margin:0 auto;position:relative;background:#04060f}
+  canvas{display:block;width:1280px;height:720px}
+  #hint{position:absolute;left:0;right:0;bottom:0;text-align:center;color:#8fa3c8;font-size:12px;padding:4px 0;background:rgba(0,0,0,.35)}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1280" height="720"></canvas><div id="hint">WASD / Arrow keys to fly &nbsp;·&nbsp; E to salvage / deliver &nbsp;·&nbsp; Click a wreck or the station to fly there &nbsp;·&nbsp; R to restart</div></div>
+<script>
+"use strict";
+// Starlight Salvage — fly a salvage ship, find broken drifting ships, dock,
+// repair them, collect their parts, and bring the parts home to the station.
+// Win: salvage all 5 wrecks and deliver 15 parts. Lose: fuel, oxygen or hull hits 0.
+const cv = document.getElementById('game');
+const ctx = cv.getContext('2d');
+const W = 1280, H = 720;
+
+// --- World: planets worth reaching, the home station, drifting wrecks ---
+const PLANETS = [
+  {name:'VERDANT', x:1080, y:130, r:52, c:'#2fae6e', c2:'#174d33', note:'green world'},
+  {name:'RUST',    x:1120, y:560, r:38, c:'#c96a2e', c2:'#5e2f12', note:'old mining world'},
+  {name:'FROST',   x: 640, y: 90, r:30, c:'#7fc4e8', c2:'#2a5a78', note:'ice world'},
+];
+const STATION = {name:'HAVEN STATION', x:150, y:360, r:46};
+const WRECKS = [
+  {id:1, name:'MV Kestrel',   x: 430, y:190, parts:3, salvaged:false, color:'#e8b64c'},
+  {id:2, name:'SS Lantern',   x: 760, y:300, parts:3, salvaged:false, color:'#e86a4c'},
+  {id:3, name:'MV Petrel',    x: 560, y:520, parts:3, salvaged:false, color:'#7fb3e8'},
+  {id:4, name:'SS Aurora',    x: 950, y:400, parts:3, salvaged:false, color:'#b48ae8'},
+  {id:5, name:'MV Gull',      x: 880, y:180, parts:3, salvaged:false, color:'#8ae8c8'},
+];
+const ASTEROIDS = [
+  {x:350,y:360,r:16,vx:0.35,vy:0.2},{x:700,y:480,r:20,vx:-0.3,vy:0.25},
+  {x:980,y:260,r:14,vx:0.25,vy:-0.3},{x:520,y:120,r:12,vx:-0.2,vy:-0.25},
+  {x:820,y:600,r:18,vx:0.3,vy:-0.2},
+];
+const STARS = [];
+for (let i=0;i<170;i++) STARS.push({x:Math.random()*W, y:Math.random()*H, r:Math.random()*1.6+0.4, a:0.3+Math.random()*0.7});
+
+let state = 'title'; // title | playing | won | lost
+let ship, keys, target, salvage, log, delivered, credits, timeSec, loseReason, hitCooldown, startTime;
+
+function newGame(){
+  ship = {x:230, y:360, vx:0, vy:0, angle:-Math.PI/2, fuel:100, o2:100, hull:100, parts:0};
+  keys = {}; target = null; salvage = {wreck:null, progress:0};
+  log = ['Welcome, salvager. 5 derelict ships are drifting in this sector.',
+         'Fly to a wreck, press E to salvage its parts, then deliver them at Haven Station.',
+         'Watch your fuel and oxygen — refuel at the station. Avoid the asteroids.'];
+  delivered = 0; credits = 0; timeSec = 0; loseReason = ''; hitCooldown = 0;
+  WRECKS.forEach(w=>{w.salvaged=false;});
+  state = 'playing';
+}
+function addLog(msg){
+  log.push(msg);
+  if (log.length > 5) log.shift();
+}
+function dist(a,b){ return Math.hypot(a.x-b.x, a.y-b.y); }
+function nearestWreck(){
+  let best=null, bd=1e9;
+  for (const w of WRECKS){ if(w.salvaged) continue; const d=dist(ship,w); if(d<bd){bd=d;best=w;} }
+  return bd<80 ? best : null;
+}
+function nearStation(){ return dist(ship, STATION) < 95; }
+
+// --- Input: keyboard + mouse ---
+addEventListener('keydown', e=>{
+  keys[e.key.toLowerCase()] = true;
+  if (e.key==='Enter' && (state==='title'||state==='won'||state==='lost')) newGame();
+  if (e.key.toLowerCase()==='r' && state!=='title') newGame();
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight',' '].includes(e.key)) e.preventDefault();
+});
+addEventListener('keyup', e=>{ keys[e.key.toLowerCase()] = false; });
+cv.addEventListener('click', e=>{
+  const r = cv.getBoundingClientRect();
+  const mx = (e.clientX-r.left)*(W/r.width), my = (e.clientY-r.top)*(H/r.height);
+  if (state==='title'){ newGame(); return; }
+  if (state==='won'||state==='lost'){ newGame(); return; }
+  target = {x:mx, y:my};
+  for (const w of WRECKS){ if(!w.salvaged && Math.hypot(mx-w.x,my-w.y)<40){ target={x:w.x,y:w.y}; return; } }
+  if (Math.hypot(mx-STATION.x,my-STATION.y)<55) target={x:STATION.x+70,y:STATION.y};
+});
+
+// --- Update: thrust, drift, salvage, delivery, hazards ---
+function update(){
+  if (state!=='playing') return;
+  timeSec += 1/60;
+  let thrusting = false;
+  const acc = 0.22;
+  if (keys['w']||keys['arrowup']){ ship.vy-=acc; thrusting=true; }
+  if (keys['s']||keys['arrowdown']){ ship.vy+=acc; thrusting=true; }
+  if (keys['a']||keys['arrowleft']){ ship.vx-=acc; thrusting=true; }
+  if (keys['d']||keys['arrowright']){ ship.vx+=acc; thrusting=true; }
+  if (target){
+    const dx=target.x-ship.x, dy=target.y-ship.y, d=Math.hypot(dx,dy);
+    if (d<12){ target=null; } else { ship.vx+=dx/d*0.18; ship.vy+=dy/d*0.18; thrusting=true; }
+  }
+  if (thrusting && ship.fuel>0){ ship.fuel=Math.max(0, ship.fuel-0.045); }
+  ship.vx*=0.985; ship.vy*=0.985;
+  const sp=Math.hypot(ship.vx,ship.vy);
+  if (sp>4.5){ ship.vx*=4.5/sp; ship.vy*=4.5/sp; }
+  if (sp>0.3) ship.angle=Math.atan2(ship.vy,ship.vx);
+  ship.x+=ship.vx; ship.y+=ship.vy;
+  ship.x=Math.max(20,Math.min(W-20,ship.x)); ship.y=Math.max(70,Math.min(H-20,ship.y));
+  ship.o2=Math.max(0, ship.o2-0.012);
+  // Asteroids drift and hurt the hull on impact.
+  hitCooldown=Math.max(0,hitCooldown-1);
+  for (const a of ASTEROIDS){
+    a.x+=a.vx; a.y+=a.vy;
+    if (a.x<10||a.x>W-10) a.vx*=-1;
+    if (a.y<70||a.y>H-10) a.vy*=-1;
+    if (hitCooldown===0 && dist(ship,a)<a.r+14){
+      ship.hull=Math.max(0,ship.hull-12); hitCooldown=60;
+      ship.vx*=-0.6; ship.vy*=-0.6;
+      addLog('Hull hit! An asteroid struck the ship. Hull '+Math.round(ship.hull)+'%.');
+    }
+  }
+  // Salvage: hold E near a wreck.
+  const w = nearestWreck();
+  if (w && keys['e']){
+    if (salvage.wreck!==w){ salvage={wreck:w,progress:0}; addLog('Docked with '+w.name+'. Repairing… hold E to salvage its parts.'); }
+    salvage.progress+=1.1;
+    ship.fuel=Math.max(0,ship.fuel-0.02);
+    if (salvage.progress>=100){
+      w.salvaged=true; ship.parts+=w.parts; salvage={wreck:null,progress:0};
+      addLog('Salvaged '+w.name+': +'+w.parts+' parts. Carrying '+ship.parts+' parts.');
+    }
+  } else if (!w){ salvage={wreck:null,progress:0}; }
+  // Deliver at the station.
+  if (nearStation() && keys['e'] && ship.parts>0){
+    delivered+=ship.parts; credits+=ship.parts*50;
+    addLog('Delivered '+ship.parts+' parts at Haven Station. +'+(ship.parts*50)+' credits. Fuel and oxygen refilled.');
+    ship.parts=0; ship.fuel=100; ship.o2=100;
+    if (delivered>=15){ state='won'; addLog('MISSION COMPLETE — all 5 wrecks salvaged, 15 parts delivered.'); }
+  }
+  if (ship.fuel<=0){ state='lost'; loseReason='Out of fuel — the ship drifted, cold and dark.'; }
+  else if (ship.o2<=0){ state='lost'; loseReason='Out of oxygen — the crew did not make it home.'; }
+  else if (ship.hull<=0){ state='lost'; loseReason='Hull destroyed by asteroids.'; }
+}
+
+// --- Render ---
+function bar(x,y,w,label,val,color){
+  ctx.fillStyle='rgba(0,0,0,.55)'; ctx.fillRect(x-2,y-2,w+4,18);
+  ctx.fillStyle='#22304a'; ctx.fillRect(x,y,w,14);
+  ctx.fillStyle=color; ctx.fillRect(x,y,w*Math.max(0,val)/100,14);
+  ctx.fillStyle='#fff'; ctx.font='bold 11px Verdana'; ctx.textAlign='left';
+  ctx.fillText(label+' '+Math.round(val)+'%', x, y+34);
+}
+function drawShip(){
+  ctx.save(); ctx.translate(ship.x,ship.y); ctx.rotate(ship.angle+Math.PI/2);
+  ctx.fillStyle='#ffd166'; ctx.beginPath(); ctx.moveTo(0,-16); ctx.lineTo(11,12); ctx.lineTo(0,6); ctx.lineTo(-11,12); ctx.closePath(); ctx.fill();
+  ctx.fillStyle='#1d4e89'; ctx.fillRect(-11,8,22,5);
+  ctx.fillStyle='#9fd8ff'; ctx.beginPath(); ctx.arc(0,-4,4,0,7); ctx.fill();
+  ctx.restore();
+  // target marker
+  if (target){ ctx.strokeStyle='#ffd166'; ctx.setLineDash([4,4]); ctx.beginPath(); ctx.arc(target.x,target.y,10,0,7); ctx.stroke(); ctx.setLineDash([]); }
+}
+function draw(){
+  ctx.fillStyle='#04060f'; ctx.fillRect(0,0,W,H);
+  for (const s of STARS){ ctx.globalAlpha=s.a; ctx.fillStyle='#fff'; ctx.fillRect(s.x,s.y,s.r,s.r); }
+  ctx.globalAlpha=1;
+  // Planets
+  for (const p of PLANETS){
+    const g=ctx.createRadialGradient(p.x-12,p.y-14,4,p.x,p.y,p.r);
+    g.addColorStop(0,p.c); g.addColorStop(1,p.c2);
+    ctx.fillStyle=g; ctx.beginPath(); ctx.arc(p.x,p.y,p.r,0,7); ctx.fill();
+    ctx.strokeStyle='rgba(255,255,255,.25)'; ctx.beginPath(); ctx.ellipse(p.x,p.y,p.r+8,p.r*0.35,0.4,0,7); ctx.stroke();
+    ctx.fillStyle='#fff'; ctx.font='bold 13px Verdana'; ctx.textAlign='center';
+    ctx.fillText(p.name, p.x, p.y+p.r+20);
+    ctx.font='11px Verdana'; ctx.fillStyle='#9fb4d8'; ctx.fillText(p.note, p.x, p.y+p.r+36);
+  }
+  // Station
+  ctx.fillStyle='#2a3f5f'; ctx.beginPath(); ctx.arc(STATION.x,STATION.y,STATION.r,0,7); ctx.fill();
+  ctx.strokeStyle='#ffd166'; ctx.lineWidth=3; ctx.beginPath(); ctx.arc(STATION.x,STATION.y,STATION.r,0,7); ctx.stroke(); ctx.lineWidth=1;
+  ctx.fillStyle='#ffd166'; ctx.font='bold 12px Verdana'; ctx.textAlign='center';
+  ctx.fillText('HAVEN', STATION.x, STATION.y-4); ctx.fillText('STATION', STATION.x, STATION.y+12);
+  ctx.fillStyle='#9fd8ff'; ctx.font='11px Verdana'; ctx.fillText('deliver parts here', STATION.x, STATION.y+STATION.r+16);
+  // Wrecks
+  for (const w of WRECKS){
+    if (w.salvaged){
+      ctx.globalAlpha=.45; ctx.strokeStyle='#5a7a5a'; ctx.setLineDash([3,3]);
+      ctx.beginPath(); ctx.arc(w.x,w.y,24,0,7); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha=1;
+      ctx.fillStyle='#7fae7f'; ctx.font='11px Verdana'; ctx.textAlign='center'; ctx.fillText(w.name+' — salvaged', w.x, w.y+38);
+      continue;
+    }
+    ctx.save(); ctx.translate(w.x,w.y); ctx.rotate(0.5);
+    ctx.fillStyle='#3a3f4a'; ctx.fillRect(-26,-9,52,18);
+    ctx.fillStyle=w.color; ctx.fillRect(-26,-9,14,18);
+    ctx.fillStyle='#ff5a4c'; ctx.beginPath(); ctx.arc(18,0,4,0,7); ctx.fill();
+    ctx.restore();
+    ctx.fillStyle='#fff'; ctx.font='bold 12px Verdana'; ctx.textAlign='center';
+    ctx.fillText(w.name, w.x, w.y-32);
+    ctx.fillStyle='#ffb84c'; ctx.font='11px Verdana'; ctx.fillText('DERELICT · '+w.parts+' parts', w.x, w.y+34);
+    if (salvage.wreck===w){
+      ctx.fillStyle='#22304a'; ctx.fillRect(w.x-40,w.y+42,80,10);
+      ctx.fillStyle='#ffd166'; ctx.fillRect(w.x-40,w.y+42,80*salvage.progress/100,10);
+      ctx.fillStyle='#fff'; ctx.font='11px Verdana'; ctx.fillText('REPAIRING '+Math.round(salvage.progress)+'%', w.x, w.y+66);
+    }
+  }
+  // Asteroids
+  for (const a of ASTEROIDS){
+    ctx.fillStyle='#6b6f7a'; ctx.beginPath(); ctx.arc(a.x,a.y,a.r,0,7); ctx.fill();
+    ctx.fillStyle='#4a4e58'; ctx.beginPath(); ctx.arc(a.x-5,a.y-4,a.r*0.4,0,7); ctx.fill();
+  }
+  if (state!=='title') drawShip();
+  // HUD top bar
+  ctx.fillStyle='rgba(2,6,18,.85)'; ctx.fillRect(0,0,W,56);
+  ctx.fillStyle='#ffd166'; ctx.font='bold 18px Verdana'; ctx.textAlign='left';
+  ctx.fillText('STARLIGHT SALVAGE', 16, 24);
+  ctx.fillStyle='#9fb4d8'; ctx.font='12px Verdana';
+  ctx.fillText('Salvage all 5 wrecks · deliver 15 parts at Haven Station', 16, 44);
+  bar(430,12,150,'FUEL',ship.fuel,'#ffb84c');
+  bar(600,12,150,'OXYGEN',ship.o2,'#7fc4e8');
+  bar(770,12,150,'HULL',ship.hull,'#7fe08a');
+  ctx.fillStyle='#fff'; ctx.font='bold 14px Verdana'; ctx.textAlign='left';
+  ctx.fillText('CARRYING '+ship.parts+' · DELIVERED '+delivered, 950, 22);
+  ctx.fillStyle='#ffd166'; ctx.fillText('CREDITS '+credits, 950, 42);
+  // Prompt
+  const w = state==='playing' ? nearestWreck() : null;
+  ctx.textAlign='center';
+  if (w){ ctx.fillStyle='#ffd166'; ctx.font='bold 15px Verdana'; ctx.fillText('Press E to salvage '+w.name+'  ('+w.parts+' parts)', W/2, 84); }
+  else if (nearStation() && ship.parts>0){ ctx.fillStyle='#ffd166'; ctx.font='bold 15px Verdana'; ctx.fillText('Press E to deliver '+ship.parts+' parts at Haven Station', W/2, 84); }
+  else if (state==='playing'){ ctx.fillStyle='#c8d6ee'; ctx.font='13px Verdana'; ctx.fillText('Fly to a glowing wreck — the nearest is marked. Click anywhere to fly there.', W/2, 84); }
+  // Log panel
+  ctx.fillStyle='rgba(2,6,18,.8)'; ctx.fillRect(880,560,384,140);
+  ctx.strokeStyle='#2a3f5f'; ctx.strokeRect(880,560,384,140);
+  ctx.fillStyle='#ffd166'; ctx.font='bold 13px Verdana'; ctx.textAlign='left'; ctx.fillText("CAPTAIN'S LOG", 896, 582);
+  ctx.fillStyle='#dbe6f7'; ctx.font='12px Verdana';
+  log.slice(-4).forEach((line,i)=>{ ctx.fillText('> '+line.slice(0,50), 896, 604+i*20); });
+  // Title / end overlays
+  if (state==='title'){
+    ctx.fillStyle='rgba(2,6,18,.78)'; ctx.fillRect(0,0,W,H);
+    ctx.fillStyle='#ffd166'; ctx.font='bold 52px Verdana'; ctx.textAlign='center';
+    ctx.fillText('STARLIGHT SALVAGE', W/2, 200);
+    ctx.fillStyle='#fff'; ctx.font='20px Verdana';
+    ctx.fillText('Fly a salvage ship. Rescue broken ships. Bring their parts home.', W/2, 245);
+    ctx.fillStyle='#dbe6f7'; ctx.font='16px Verdana';
+    ctx.fillText('5 derelict ships drift in this sector — Kestrel, Lantern, Petrel, Aurora and Gull.', W/2, 300);
+    ctx.fillText('Dock with each one, hold E to repair and salvage its 3 parts,', W/2, 328);
+    ctx.fillText('then deliver 15 parts at Haven Station. Mind your fuel and oxygen.', W/2, 356);
+    ctx.fillStyle='#ffd166'; ctx.font='bold 18px Verdana';
+    ctx.fillText('WASD / arrows to fly  ·  E to salvage / deliver  ·  Click to fly there', W/2, 410);
+    ctx.fillStyle='#fff'; ctx.font='bold 22px Verdana';
+    ctx.fillText('Click or press Enter to launch', W/2, 470);
+    ctx.fillStyle='#9fb4d8'; ctx.font='13px Verdana';
+    ctx.fillText('A complete, original space exploration game — no network, no account, just you and the stars.', W/2, 520);
+  }
+  if (state==='won'){
+    ctx.fillStyle='rgba(2,20,8,.82)'; ctx.fillRect(0,0,W,H);
+    ctx.fillStyle='#7fe08a'; ctx.font='bold 44px Verdana'; ctx.textAlign='center';
+    ctx.fillText('MISSION COMPLETE', W/2, 260);
+    ctx.fillStyle='#fff'; ctx.font='20px Verdana';
+    ctx.fillText('All 5 wrecks salvaged · 15 parts delivered · '+credits+' credits earned', W/2, 310);
+    ctx.fillText('Time '+Math.floor(timeSec/60)+':'+String(Math.floor(timeSec%60)).padStart(2,'0')+'  ·  Hull '+Math.round(ship.hull)+'% left', W/2, 345);
+    ctx.fillStyle='#ffd166'; ctx.font='bold 18px Verdana';
+    ctx.fillText('Press R or click to fly again', W/2, 400);
+  }
+  if (state==='lost'){
+    ctx.fillStyle='rgba(20,2,2,.85)'; ctx.fillRect(0,0,W,H);
+    ctx.fillStyle='#ff7a6a'; ctx.font='bold 44px Verdana'; ctx.textAlign='center';
+    ctx.fillText('MISSION LOST', W/2, 260);
+    ctx.fillStyle='#fff'; ctx.font='20px Verdana'; ctx.fillText(loseReason, W/2, 310);
+    ctx.fillText('Parts delivered: '+delivered+' of 15', W/2, 345);
+    ctx.fillStyle='#ffd166'; ctx.font='bold 18px Verdana';
+    ctx.fillText('Press R or click to try again', W/2, 400);
+  }
+}
+
+// --- Screenshot staging: ?shot=start|play|salvage|end ---
+function stageShot(q){
+  newGame();
+  if (q==='start'){ state='title'; return; }
+  if (q==='play'){
+    ship.x=700; ship.y=300; ship.vx=0.6; ship.vy=-0.4; ship.fuel=78; ship.o2=84; ship.hull=92; ship.parts=3;
+    WRECKS[0].salvaged=true; delivered=3; credits=150;
+    log=['Salvaged MV Kestrel: +3 parts. Carrying 3 parts.',
+         'SS Lantern is drifting near the centre — 3 parts aboard.',
+         'Fuel 78% — Haven Station refills fuel and oxygen.',
+         'Asteroids ahead. Keep clear of the grey rocks.'];
+    return;
+  }
+  if (q==='salvage'){
+    ship.x=760; ship.y=300; ship.fuel=64; ship.o2=71; ship.hull=88; ship.parts=6; delivered=6; credits=300;
+    WRECKS[0].salvaged=true; WRECKS[1].salvaged=false;
+    salvage={wreck:WRECKS[1], progress:62};
+    log=['Docked with SS Lantern. Repairing… hold E to salvage its parts.',
+         'Salvaged MV Kestrel: +3 parts. Carrying 3 parts.',
+         'Delivered 3 parts at Haven Station. +150 credits.',
+         'Oxygen 71% — refills at the station.'];
+    return;
+  }
+  if (q==='end'){
+    state='won'; ship.fuel=41; ship.o2=58; ship.hull=76; ship.parts=0; delivered=15; credits=750; timeSec=272;
+    WRECKS.forEach(w=>{w.salvaged=true;});
+    log=['MISSION COMPLETE — all 5 wrecks salvaged, 15 parts delivered.',
+         'Delivered 3 parts at Haven Station. +150 credits.',
+         'Salvaged MV Gull: +3 parts. Carrying 3 parts.',
+         'The sector is clear. Haven Station is safe.'];
+    return;
+  }
+}
+
+// --- Main loop ---
+window.__salvage = () => ({state, delivered, credits, parts: ship.parts, fuel: Math.round(ship.fuel), o2: Math.round(ship.o2), hull: Math.round(ship.hull)});
+newGame(); state='title';
+const params = new URLSearchParams(location.search);
+if (params.get('shot')) stageShot(params.get('shot'));
+function loop(){ update(); draw(); requestAnimationFrame(loop); }
+loop();
+</script>
+</body>
+</html>
